@@ -11,6 +11,7 @@ matching route the probe is reported as not sent.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -21,7 +22,9 @@ from pydantic import BaseModel, Field
 from .drill import (
     Drill,
     DrillError,
+    GroupSetupError,
     ManualClock,
+    NeighbourSpec,
     plan_probe,
 )
 from .probe import LOOPBACK, UdpProbeNetwork
@@ -81,6 +84,11 @@ class DrillApp:
         self.network = network or UdpProbeNetwork(
             enabled=os.environ.get("PROBE_UDP_ENABLED", "1") != "0"
         )
+        # Serialises configuration commits (/setup group, single upsert,
+        # reset) with probe selection+dispatch.  The receipt wait of a probe
+        # is deliberately outside this lock, so in-flight probes can overlap
+        # a configuration switch.
+        self.config_lock = threading.RLock()
 
     def start(self) -> None:
         for nb in self.drill.neighbours.values():
@@ -90,9 +98,73 @@ class DrillApp:
         self.network.stop()
 
     def reset(self) -> None:
-        self.network.stop()
-        self.network = UdpProbeNetwork(enabled=self.network.enabled)
-        self.drill = Drill(ManualClock())
+        with self.config_lock:
+            self.network.stop()
+            self.network = UdpProbeNetwork(enabled=self.network.enabled)
+            self.drill = Drill(ManualClock())
+
+    def setup_group(self, specs: list[NeighbourSpec]):
+        """Apply a primary/secondary group as one transaction.
+
+        The model group is validated and committed inside
+        :meth:`Drill.setup_group` (all validation happens before any
+        mutation).  UDP endpoints are then reconciled through the
+        ``register`` seam one neighbour at a time.  If validation failed the
+        model never changed; if an endpoint cannot start after the model
+        commit, the pre-group configuration snapshot is restored and the
+        previous endpoints are re-registered, so the old configuration and
+        forwarding path stay usable.
+        """
+        with self.config_lock:
+            names = [spec.name.strip() for spec in specs]
+            snapshot = self.drill.group_config_snapshot(names)
+            # Raises DrillError (400/409) before any mutation on bad input.
+            neighbours = self.drill.setup_group(specs)
+            if not self.network.enabled:
+                return neighbours
+            try:
+                for nb in neighbours:
+                    endpoint = self.network.register(nb.name, nb.address)
+                    if endpoint is None:
+                        raise GroupSetupError(
+                            f"could not start UDP endpoint for neighbour {nb.name!r} "
+                            f"at {nb.address}; the /setup group was rolled back"
+                        )
+            except GroupSetupError:
+                self._rollback_setup_group(names, snapshot)
+                raise
+            except Exception as exc:  # transport failure must not leave a half group
+                self._rollback_setup_group(names, snapshot)
+                raise GroupSetupError(
+                    f"UDP endpoint startup failed: {exc}; the /setup group was rolled back"
+                ) from exc
+            return neighbours
+
+    def _rollback_setup_group(self, names: list[str], snapshot: dict) -> None:
+        """Restore model config and best-effort the previous endpoints."""
+        try:
+            self.drill.restore_group_config(snapshot)
+        except Exception:  # pragma: no cover - rollback must always run
+            pass
+        if not self.network.enabled:
+            return
+        for name in names:
+            fields = snapshot.get(name) or {}
+            if fields.get("exists"):
+                try:
+                    # Idempotent when the old endpoint is still serving;
+                    # rebinds a neighbour whose intermediate generation won.
+                    self.network.register(name, fields["address"])
+                except Exception:  # pragma: no cover - best effort compensation
+                    pass
+            else:
+                # The failed group created this neighbour; drop its endpoint.
+                unregister = getattr(self.network, "unregister", None)
+                if callable(unregister):
+                    try:
+                        unregister(name)
+                    except Exception:  # pragma: no cover - best effort compensation
+                        pass
 
 
 def create_app(state: Optional[DrillApp] = None) -> FastAPI:
@@ -113,7 +185,11 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
             "Dual-neighbour IPv4 drill for validating forwarding while the primary "
             "BGP neighbour restarts gracefully.\n\n"
             "1. POST `/setup` (or `/neighbours`) to enter primary/secondary "
-            "neighbours, their addresses and priorities.\n"
+            "neighbours, their addresses and priorities.  `/setup` applies the "
+            "pair as one atomic group: the two addresses may be swapped in a "
+            "single call (routes and sessions are retained), while a duplicate "
+            "address, invalid field or UDP endpoint startup failure rejects the "
+            "whole group and leaves the previous config and forwarding intact.\n"
             "2. POST `/neighbours/{name}/announce` to load prefixes.\n"
             "3. POST `/neighbours/{name}/restart` with a grace period: the primary's "
             "routes are retained as stale and keep forwarding; the old session's "
@@ -194,44 +270,67 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
     @app.post("/neighbours", tags=["setup"], summary="Create or update one neighbour")
     def upsert_neighbour(payload: NeighbourIn) -> dict:
         st = app_state()
-        try:
-            nb = st.drill.upsert_neighbour(
-                name=payload.name,
-                address=payload.address,
-                priority=payload.priority,
-                primary=payload.primary,
-                grace_seconds=payload.grace_seconds,
-            )
-        except DrillError as exc:
-            raise fail(exc) from exc
-        if st.network.enabled and st.network.register(nb.name, nb.address) is None:
-            st.network.errors.append(f"could not start UDP endpoint for {nb.name!r}")
+        with st.config_lock:
+            try:
+                nb = st.drill.upsert_neighbour(
+                    name=payload.name,
+                    address=payload.address,
+                    priority=payload.priority,
+                    primary=payload.primary,
+                    grace_seconds=payload.grace_seconds,
+                )
+            except DrillError as exc:
+                raise fail(exc) from exc
+            if st.network.enabled and st.network.register(nb.name, nb.address) is None:
+                st.network.errors.append(f"could not start UDP endpoint for {nb.name!r}")
         return {"neighbour": neighbour_summary(nb)}
 
-    @app.post("/setup", tags=["setup"], summary="Configure primary and secondary neighbours")
+    @app.post(
+        "/setup",
+        tags=["setup"],
+        summary="Configure primary and secondary as one atomic group (supports address swap)",
+    )
     def setup(payload: SetupIn) -> dict:
         st = app_state()
-        try:
-            p = st.drill.upsert_neighbour(
+        # The wrapper keys define the roles: payload.primary is always the
+        # primary and payload.secondary the standby, matching the original
+        # contract and every existing caller.
+        specs = [
+            NeighbourSpec(
                 name=payload.primary.name,
                 address=payload.primary.address,
                 priority=payload.primary.priority,
                 primary=True,
                 grace_seconds=payload.primary.grace_seconds,
-            )
-            s = st.drill.upsert_neighbour(
+            ),
+            NeighbourSpec(
                 name=payload.secondary.name,
                 address=payload.secondary.address,
                 priority=payload.secondary.priority,
                 primary=False,
                 grace_seconds=payload.secondary.grace_seconds,
-            )
+            ),
+        ]
+        try:
+            neighbours = st.setup_group(specs)
         except DrillError as exc:
             raise fail(exc) from exc
-        for nb in (p, s):
-            if st.network.enabled and st.network.register(nb.name, nb.address) is None:
-                st.network.errors.append(f"could not start UDP endpoint for {nb.name!r}")
-        return {"primary": neighbour_summary(p), "secondary": neighbour_summary(s)}
+        primary = next(nb for nb in neighbours if nb.primary)
+        secondary = next(nb for nb in neighbours if not nb.primary)
+        return {
+            "primary": neighbour_summary(primary),
+            "secondary": neighbour_summary(secondary),
+            "group": {
+                "atomic": True,
+                "config_version": st.drill.config_version,
+                "address_swap_supported": True,
+                "note": (
+                    "Both neighbours were committed as one group; exchanging the "
+                    "two addresses is allowed and routes/sessions are retained. "
+                    "Any validation or endpoint failure rejects the entire group."
+                ),
+            },
+        }
 
     # -----------------------------------------------------------------
     # Graceful restart
@@ -354,31 +453,42 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
     @app.post("/probe", tags=["probe"], summary="Select a route and send a local UDP probe")
     def probe(payload: ProbeIn) -> JSONResponse:
         st = app_state()
-        try:
-            plan = plan_probe(payload.destination, st.drill.select)
-        except DrillError as exc:
-            raise fail(exc) from exc
-        if not plan["sent"]:
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "destination": plan["destination"],
-                    "sent": False,
-                    "reason": "no route",
-                    "selected_neighbour": None,
-                    "next_hop": None,
-                    "used_stale_route": False,
-                    "received_neighbour": None,
-                    "udp": None,
-                },
+        network = st.network
+        with st.config_lock:
+            try:
+                plan = plan_probe(payload.destination, st.drill.select)
+            except DrillError as exc:
+                raise fail(exc) from exc
+            if not plan["sent"]:
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "destination": plan["destination"],
+                        "sent": False,
+                        "reason": "no route",
+                        "selected_neighbour": None,
+                        "next_hop": None,
+                        "used_stale_route": False,
+                        "received_neighbour": None,
+                        "config_version": st.drill.config_version,
+                        "udp": None,
+                    },
+                )
+            route = plan["route"]
+            config_version = st.drill.config_version
+            # Selection and dispatch happen under the same configuration lock,
+            # so the endpoint target belongs to the same config generation as
+            # the selected route.
+            udp = network.dispatch(
+                neighbour=route.neighbour,
+                destination=plan["destination"],
+                next_hop=route.next_hop,
+                prefix=route.prefix,
             )
-        route = plan["route"]
-        udp = st.network.send(
-            neighbour=route.neighbour,
-            destination=plan["destination"],
-            next_hop=route.next_hop,
-            prefix=route.prefix,
-        )
+        # The packet is already dispatched and its pending receipt registered;
+        # waiting is unlocked so a /setup can switch endpoints while this
+        # probe is in flight.  Receipt attribution keeps the send-time owner.
+        udp = network.wait_for_receipt(udp)
         return JSONResponse(
             status_code=200,
             content={
@@ -396,6 +506,8 @@ def create_app(state: Optional[DrillApp] = None) -> FastAPI:
                 "udp_target": udp["target"],
                 "udp_mode": udp["mode"],
                 "probe_id": udp["probe_id"],
+                "config_version": config_version,
+                "attribution": udp.get("attribution"),
                 "udp": udp,
             },
         )
